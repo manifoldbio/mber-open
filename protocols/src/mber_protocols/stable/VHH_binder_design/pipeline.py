@@ -1,11 +1,7 @@
 import argparse
+from contextlib import contextmanager, ExitStack
 import time
 
-from mber_protocols.stable.VHH_binder_design.config import ModelConfig, LossConfig, TrajectoryConfig, EnvironmentConfig, TemplateConfig, EvaluationConfig
-from mber_protocols.stable.VHH_binder_design.template import TemplateModule
-from mber_protocols.stable.VHH_binder_design.trajectory import TrajectoryModule
-from mber_protocols.stable.VHH_binder_design.evaluation import EvaluationModule
-from mber_protocols.stable.VHH_binder_design.state import DesignState, TemplateData
 
 def parse_args():
     """
@@ -25,6 +21,79 @@ def parse_args():
     return parser.parse_args()
 
 
+def _new_state(**inputs):
+    from mber.utils.runtime import (
+        configure_jax_compilation_cache, preserve_xla_flags, set_jax_preallocate_false,
+    )
+
+    set_jax_preallocate_false()
+    configure_jax_compilation_cache()
+    with preserve_xla_flags():
+        from mber_protocols.stable.VHH_binder_design.state import DesignState, TemplateData
+
+    return DesignState(template_data=TemplateData(**inputs))
+
+
+@contextmanager
+def _modules(
+    *, aux_device="auto", generate_animation=True, relax_accepted_only=False, accept_binder=None,
+):
+    """Keep models resident and release them even if initialization fails."""
+    from mber_protocols.stable.VHH_binder_design import (
+        TemplateModule, TrajectoryModule, EvaluationModule,
+    )
+    from mber_protocols.stable.VHH_binder_design.config import (
+        EnvironmentConfig, EvaluationConfig, LossConfig, ModelConfig, TemplateConfig, TrajectoryConfig,
+    )
+
+    env = EnvironmentConfig()
+    models, loss = ModelConfig(), LossConfig()
+    cfg = EvaluationConfig(aux_device=aux_device, relax_accepted_only=relax_accepted_only)
+    with ExitStack() as stack:
+        template = TemplateModule(TemplateConfig(aux_device=aux_device), env, keep_models=True)
+        stack.callback(template.teardown, release_shared=True)
+        trajectory = TrajectoryModule(
+            models, loss, TrajectoryConfig(generate_animation=generate_animation), env, keep_models=True
+        )
+        stack.callback(trajectory.teardown, release_shared=True)
+        evaluation = EvaluationModule(
+            models, loss, cfg, env, keep_models=True, accept_binder=accept_binder
+        )
+        stack.callback(evaluation.teardown, release_shared=True)
+        try:
+            yield template, trajectory, evaluation
+        finally:
+            # Detach borrowed references. The template owns and releases both models.
+            for name in tuple(evaluation._shared_attrs):
+                evaluation._detach_or_release(name)
+
+
+def _run_trajectory(state, template, trajectory, evaluation):
+    for module in (template, trajectory):
+        module.setup(state)
+        state = module.run(state)
+        module.teardown(state)
+
+    if state.trajectory_data.early_stop or not state.trajectory_data.final_seqs:
+        print("Skipping evaluation (early stop or no final sequences).")
+        return state
+
+    cfg = evaluation.config
+    evaluation._share_aux_model(
+        "esm_model", cfg.plm_model,
+        template.esm_model if cfg.plm_model == template.config.plm_model else None,
+    )
+    evaluation._share_aux_model(
+        "monomer_folding_model", cfg.monomer_folding_model,
+        template.folding_model if cfg.monomer_folding_model == template.config.folding_model else None,
+    )
+
+    evaluation.setup(state)
+    state = evaluation.run(state)
+    evaluation.teardown(state)
+    return state
+
+
 def main(
     output_dir: str,
     target_id: str,
@@ -37,58 +106,11 @@ def main(
     Run the VHH binder design protocol. This implementation follows the same process as the example in `template_trajectory_evaluation_example_PDL1.ipynb`.
     """
     start_time = time.time()
-    
-    template_config = TemplateConfig()
-    model_config = ModelConfig()
-    loss_config = LossConfig()
-    trajectory_config = TrajectoryConfig()
-    environment_config = EnvironmentConfig()
-    evaluation_config = EvaluationConfig()
-    
-    
-    design_state = DesignState(
-        template_data=TemplateData(
-            target_id=target_id,
-            target_name=target_name,
-            masked_binder_seq=masked_binder_seq,
-            region=region,
-            target_hotspot_residues=target_hotspot_residues
-        )
+    state = _new_state(
+        target_id=target_id, target_name=target_name, masked_binder_seq=masked_binder_seq,
+        region=region, target_hotspot_residues=target_hotspot_residues,
     )
-
-    template_module = TemplateModule(
-        template_config=template_config,
-        environment_config=environment_config,
-    )
-
-    template_module.setup(design_state)
-    design_state = template_module.run(design_state)
-    template_module.teardown(design_state)
-
-    trajectory_module = TrajectoryModule(
-        model_config=model_config,
-        loss_config=loss_config,
-        trajectory_config=trajectory_config,
-        environment_config=environment_config,
-    )
-
-    trajectory_module.setup(design_state)
-    design_state = trajectory_module.run(design_state)
-    trajectory_module.teardown(design_state)
-
-    evaluation_module = EvaluationModule(
-        model_config=model_config,
-        evaluation_config=evaluation_config,
-        loss_config=loss_config,
-        environment_config=environment_config,
-    )
-
-    evaluation_module.setup(design_state)
-    design_state = evaluation_module.run(design_state)
-    evaluation_module.teardown(design_state)
-
-    design_state.to_dir(output_dir)
-
+    with _modules() as (template, trajectory, evaluation):
+        state = _run_trajectory(state, template, trajectory, evaluation)
+    state.to_dir(output_dir)
     print(f"Design completed for {target_name} and saved to {output_dir}. Design time: {time.time() - start_time} seconds")
-
-    return

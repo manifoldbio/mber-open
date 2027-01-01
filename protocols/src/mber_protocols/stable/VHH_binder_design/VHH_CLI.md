@@ -37,10 +37,23 @@ mber-vhh \
   --min-plddt 0.70 \
   --no-animations \
   --no-pickle \
-  --no-png
+  --no-png \
+  --aux-device auto
 ```
 - Required (if not using `--settings`): `--input-pdb`, `--output-dir`, `--chains`
 - Optional (defaults in parentheses): `--target-name` (PDB filename stem), `--hotspots` (none), `--num-accepted` (100), `--max-trajectories` (10000), `--min-iptm` (0.75), `--min-plddt` (0.70), `--no-animations` (off), `--no-pickle` (off), `--no-png` (off)
+
+### Runtime options
+
+OpenMM runs AMBER relaxation in memory on the GPU by default when its CUDA
+platform is available. In the Python API, `use_gpu=None` selects CPU if CUDA
+is unavailable or the environment device is `cpu`. Set `use_gpu=True` to
+require CUDA or `use_gpu=False` to explicitly select CPU.
+
+- AMBER relaxes every evaluated candidate by default. Use `--relax-accepted-only` to skip relaxation for candidates below either the iPTM or pLDDT threshold.
+- `--aux-device` controls the ESM2 and NBB2 PyTorch models independently of OpenMM. The default `auto` moves each model to CUDA when available and back to CPU between uses. Choose `cuda` or `cpu` to keep those models on one device.
+- `--no-animations` skips both generating and saving trajectory animations.
+- If you omit `--hotspots`, the CLI reuses the first automatically selected hotspots for subsequent trajectories.
 
 ### Option 3: Interactive mode
 Prompts for the same inputs with defaults shown:
@@ -66,7 +79,7 @@ target:
   pdb: /abs/path/target.pdb          # or PDB code, UniProt ID, s3://...
   name: PDL1                         # optional; defaults to PDB filename stem
   chains: "A"                        # e.g., "A" or "A,B"
-  hotspots: ["A56"]                  # optional; omit or [] to bind anywhere
+  hotspots: ["A56"]                  # optional, omit for automatic selection
 binder:
   # Optional: customize VHH framework with masked CDRs (use '*' for design positions)
   # masked_sequence: "EVQLVESGGGLVQPGGSLRLSCAASG*********WFRQAPGKEREF***********NADSVKGRFTISRDNAKNTLYLQMNSLRAEDTAVYYC************WGQGTLVTVSS"
@@ -88,7 +101,6 @@ Given `output_dir`, the CLI writes:
 - `runs/<trajectory_name>/` – full state for each trajectory (JSONs, PDBs, summary)
 
 ### Notes
-- Hotspots are optional; omit to bind anywhere.
 - Chains accepts single or multiple chains (e.g., `A` or `A,B`).
 - All VHH protocol defaults are preserved (losses, iterations, optimizer, models, etc.).
 - Device defaults to GPU if available (standard mBER defaults). Ensure your CUDA device is visible.
