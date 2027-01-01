@@ -37,6 +37,7 @@ def _new_state(**inputs):
 @contextmanager
 def _modules(
     *, aux_device="auto", generate_animation=True, relax_accepted_only=False, accept_binder=None,
+    afm_af2="auto", afm_backend="auto",
 ):
     """Keep models resident and release them even if initialization fails."""
     from mber_protocols.stable.VHH_binder_design import (
@@ -46,7 +47,7 @@ def _modules(
         EnvironmentConfig, EvaluationConfig, LossConfig, ModelConfig, TemplateConfig, TrajectoryConfig,
     )
 
-    env = EnvironmentConfig()
+    env = EnvironmentConfig(afm_af2=afm_af2, afm_backend=afm_backend)
     models, loss = ModelConfig(), LossConfig()
     cfg = EvaluationConfig(aux_device=aux_device, relax_accepted_only=relax_accepted_only)
     with ExitStack() as stack:
@@ -105,7 +106,10 @@ def main(
     """
     Run the VHH binder design protocol. This implementation follows the same process as the example in `template_trajectory_evaluation_example_PDL1.ipynb`.
     """
+    from mber.utils.afm import configure_afm_pre_jax
+
     start_time = time.time()
+    configure_afm_pre_jax()
     state = _new_state(
         target_id=target_id, target_name=target_name, masked_binder_seq=masked_binder_seq,
         region=region, target_hotspot_residues=target_hotspot_residues,

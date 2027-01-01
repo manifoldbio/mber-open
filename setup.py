@@ -11,6 +11,7 @@ setup(
     package_dir={"": "src"},
     python_requires=">=3.11",
     install_requires=requirements,
+    extras_require={"accel": ["ariax-formers>=1.1.1"]},
     author="Erik Swanson",
     author_email="erik@manifold.bio",
     description="Manifold Binder Engineering and Refinement. A package for format-specific protein binder design.",

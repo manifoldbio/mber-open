@@ -54,6 +54,22 @@ require CUDA or `use_gpu=False` to explicitly select CPU.
 - `--aux-device` controls the ESM2 and NBB2 PyTorch models independently of OpenMM. The default `auto` moves each model to CUDA when available and back to CPU between uses. Choose `cuda` or `cpu` to keep those models on one device.
 - `--no-animations` skips both generating and saving trajectory animations.
 - If you omit `--hotspots`, the CLI reuses the first automatically selected hotspots for subsequent trajectories.
+- `--ariax-formers` controls optional AF2-Multimer acceleration. The default `auto` silently skips an absent package. Use `on` to require it or `off` to disable it. `AFM_DISABLE=1` overrides this setting.
+- `--ariax-backend` accepts `auto`, `cuda`, `tpu`, or `metal`. The default `auto` honors the shell's `AFM_BACKEND`.
+
+CLI flags override the YAML settings below. The same keys also work at the top level.
+
+```yaml
+acceleration:
+  ariax_formers: "auto"
+  ariax_backend: "auto"
+```
+
+See the [installation instructions](../../../../../README.md#optional-af2-multimer-acceleration).
+The optional package uses `LicenseRef-AriaxBio-SAL-1.2`. Review its
+[LICENSE](https://github.com/cytokineking/ariax-formers/blob/main/LICENSE) and
+[AGENTS.md](https://github.com/cytokineking/ariax-formers/blob/main/AGENTS.md)
+for commercial-use and AI provider restrictions.
 
 ### Option 3: Interactive mode
 Prompts for the same inputs with defaults shown:

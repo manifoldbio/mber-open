@@ -18,6 +18,7 @@ from mber.core.data.state import DesignState, BinderData
 from mber.models.colabfold.relax import relax_me
 from mber.models.plm import PLM_MODELS
 from mber.models.folding import FOLDING_MODELS
+from mber.utils.afm import release_accelerator_pools
 from mber.utils.pdb_utils import fold_binder
 from mber.utils.timing_utils import timer, time_method
 
@@ -118,6 +119,8 @@ class BaseEvaluationModule(_BaseAFModule):
             binder.timings = timings
             if self._should_relax(binder):
                 with timer(f"Relax binder {i} complex", self._log, timings):
+                    if use_gpu:
+                        release_accelerator_pools()
                     binder.relaxed_pdb, debug, _ = relax_me(
                         pdb_lines=binder.complex_pdb,
                         use_gpu=use_gpu,

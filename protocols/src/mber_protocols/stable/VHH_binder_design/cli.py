@@ -186,8 +186,24 @@ def _parse_args(argv=None) -> argparse.Namespace:
         default="auto",
         help="Device for auxiliary PyTorch models (ESM2/NBB2): auto, cuda, or cpu (default auto)",
     )
+    p.add_argument(
+        "--ariax-formers",
+        choices=["auto", "on", "off"],
+        default=None,
+        help="Optional ariax-formers AF2-Multimer acceleration: auto, on, or off (default auto)",
+    )
+    p.add_argument(
+        "--ariax-backend",
+        choices=["auto", "cuda", "tpu", "metal"],
+        default=None,
+        help="Backend for optional ariax-formers acceleration: auto, cuda, tpu, or metal (default auto)",
+    )
     p.add_argument("--interactive", action="store_true", help="Prompt for required values with defaults shown")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    # Keep an explicit --ariax-formers auto distinct from an omitted flag.
+    args.settings_cfg = _load_settings(args.settings) if args.settings else {}
+    args.ariax_formers, args.ariax_backend = _resolve_afm_opts(args, args.settings_cfg)
+    return args
 
 
 def _prompt(text: str, default: Optional[str] = None) -> str:
@@ -261,6 +277,24 @@ def _merge_flags_into_cfg(args: argparse.Namespace) -> Optional[Dict[str, Any]]:
     return cfg
 
 
+def _resolve_afm_opts(args: argparse.Namespace, cfg: Dict[str, Any]) -> tuple[str | bool, str]:
+    section = cfg.get("acceleration") or {}
+    if not isinstance(section, dict):
+        raise ValueError("The acceleration setting must be a mapping.")
+
+    def option(flag, key, alias):
+        if flag is not None:
+            return flag
+        for settings in (section, cfg):
+            for name in (key, alias):
+                if settings.get(name) is not None:
+                    return settings[name]
+        return "auto"
+
+    return (option(args.ariax_formers, "ariax_formers", "afm_af2"),
+            option(args.ariax_backend, "ariax_backend", "afm_backend"))
+
+
 def _build_state_from_cfg(cfg: Dict[str, Any]) -> Dict[str, Any]:
     out_cfg = cfg["output"]
     out_dir = out_cfg["dir"]
@@ -326,7 +360,7 @@ def main() -> None:
     args = _parse_args()
 
     if args.settings:
-        cfg = _load_settings(args.settings)
+        cfg = args.settings_cfg
     elif args.interactive:
         cfg = _collect_interactive()
     else:
@@ -343,6 +377,10 @@ def main() -> None:
         else:
             cfg = flags_cfg
 
+    from mber.utils.afm import configure_afm_pre_jax
+
+    acceleration = dict(afm_af2=args.ariax_formers, afm_backend=args.ariax_backend)
+    configure_afm_pre_jax(acceleration)
     built = _build_state_from_cfg(cfg)
     output_dir = built["output_dir"]
     num_accepted = built["num_accepted"]
@@ -387,7 +425,7 @@ def main() -> None:
     with _modules(
         aux_device=args.aux_device, generate_animation=not skip_animations,
         relax_accepted_only=args.relax_accepted_only,
-        accept_binder=accept,
+        accept_binder=accept, **acceleration,
     ) as (template, trajectory, evaluation):
         while traj_count < max_trajectories and accepted_count < remaining_needed:
             traj_count += 1

@@ -125,3 +125,5 @@ class BaseEnvironmentConfig:
     """Base configuration for environment."""
     af_params_dir: str = "~/.mber/af_params"
     device: str = "cuda:0"
+    afm_af2: Union[str, bool] = "auto"
+    afm_backend: str = "auto"

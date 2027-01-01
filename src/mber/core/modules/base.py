@@ -12,6 +12,11 @@ from dataclasses import asdict
 from time import perf_counter
 
 from mber.core.data.state import DesignState
+from mber.utils.afm import (
+    activate_afm_colabdesign,
+    release_accelerator_pools,
+    validate_afm_model_transition,
+)
 from mber.utils.runtime import flush_torch_cache, resolve_aux_device
 from mber.utils.timing_utils import timer
 
@@ -150,6 +155,8 @@ class BaseModule:
         self._detach_or_release(attr)
         # Auto mode keeps inactive models on CPU. Trajectory bias updates are CPU-only.
         device = "cpu" if getattr(self.config, "aux_device", "auto") == "auto" else self._aux_device()
+        if device.startswith("cuda"):
+            release_accelerator_pools()
         with timer(label, self._log, timings) if timings is not None else nullcontext():
             setattr(self, attr, registry[name](device=device))
         self._aux_names[attr] = name
@@ -160,6 +167,8 @@ class BaseModule:
         """Keep only the active auxiliary model on the accelerator in auto mode."""
         device = self._aux_device()
         if model.device != device:
+            if device.startswith("cuda"):
+                release_accelerator_pools()
             try:
                 model.to_device(device)
             except RuntimeError as exc:
@@ -214,6 +223,7 @@ class BaseModule:
         if release_shared:
             self._shared_attrs.clear()
         gc.collect()
+        release_accelerator_pools()
         flush_torch_cache()
 
 
@@ -222,6 +232,7 @@ class _BaseAFModule(BaseModule):
 
     _model_attr: str
     _loaded_af_sig = None
+    _loaded_afm_sig = None
     _owned_loss_cbs = ()
     _initial_opt = None
 
@@ -229,17 +240,15 @@ class _BaseAFModule(BaseModule):
         self._owned_loss_cbs = ()
         self._initial_opt = None
         self._loaded_af_sig = None
+        self._loaded_afm_sig = None
         self._detach_or_release(self._model_attr)
+        release_accelerator_pools()
 
     def _prepare_model(
         self, *, models, multimer, recycles,
         protocol="binder", use_templates=False, debug=False,
     ):
         from copy import deepcopy
-        from mber.models.colabdesign.model import AFModel
-        from mber.models.colabdesign.loss import (
-            add_rg_loss, add_i_ptm_loss, add_hbond_loss, add_salt_bridge_loss,
-        )
 
         indices = tuple(models) if models else ()
         path = os.path.expanduser(self.environment_config.af_params_dir)
@@ -250,6 +259,11 @@ class _BaseAFModule(BaseModule):
                 self._reset_af_model()
                 # Loss callbacks can hold cycles back to the old model and its weights.
                 gc.collect()
+            afm_status = activate_afm_colabdesign(self.environment_config)
+            from mber.models.colabdesign.model import AFModel
+            from mber.models.colabdesign.loss import (
+                add_rg_loss, add_i_ptm_loss, add_hbond_loss, add_salt_bridge_loss,
+            )
             model = AFModel(
                 protocol=protocol, debug=debug, data_dir=path, use_multimer=multimer,
                 use_templates=use_templates, num_recycles=recycles,
@@ -265,7 +279,10 @@ class _BaseAFModule(BaseModule):
             self._owned_loss_cbs = callbacks[start:]
             self._initial_opt = deepcopy(model.opt)
             self._loaded_af_sig = sig
+            self._loaded_afm_sig = (bool(afm_status["active"]), afm_status["requested_backend"])
         else:
+            if self._loaded_afm_sig is not None:
+                validate_afm_model_transition(self.environment_config, self._loaded_afm_sig)
             model = getattr(self, self._model_attr)
             # Restore defaults before _prep_binder snapshots the next run's options.
             model.opt = deepcopy(self._initial_opt)
