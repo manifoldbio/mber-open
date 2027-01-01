@@ -1,11 +1,13 @@
 from abc import ABC, abstractmethod
 import numpy as np
 import torch
-from typing import Optional, List, Tuple, Union
+from typing import Optional, List, Tuple, Union, Self
 from pathlib import Path
 import os
 from urllib.parse import urlparse
 import boto3
+
+from mber.utils.runtime import flush_torch_cache
 
 # Standard amino acids in alphabetical order (by three-letter code)
 STANDARD_AAS = [
@@ -48,6 +50,30 @@ class ProteinLanguageModel(ABC):
         """Mapping from amino acid characters to token IDs."""
         pass
 
+    def _require_model(self):
+        if self.model is None or self.tokenizer is None:
+            raise RuntimeError(f"{type(self).__name__} has been released")
+
+    def to_device(self, device: str) -> Self:
+        """Move model weights and keep the tokenization device in sync."""
+        self._require_model()
+        self.model.to(device)
+        self.device = str(device)
+        if self.device.startswith("cpu"):
+            flush_torch_cache()
+        return self
+
+    def release(self) -> None:
+        """Offload the model and drop per-instance references."""
+        if self.model is None:
+            return
+        try:
+            self.to_device("cpu")
+        finally:
+            self.model = self.tokenizer = None
+            if hasattr(self, "pretrained"):
+                self.pretrained = None
+
     @abstractmethod
     def get_logits(self, masked_sequence: str) -> Union[np.ndarray, torch.Tensor]:
         """
@@ -62,6 +88,7 @@ class ProteinLanguageModel(ABC):
         """
         pass
 
+    @torch.no_grad()
     def get_probabilities(
         self,
         masked_sequence: str,
@@ -259,6 +286,7 @@ class ProteinLanguageModel(ABC):
         plt.savefig(output_path, dpi=300, bbox_inches="tight")
         plt.close()
 
+    @torch.no_grad()
     def get_unmask_cce_score(
         self,
         sequence: str,
@@ -269,7 +297,7 @@ class ProteinLanguageModel(ABC):
         """
 
         logits = self.get_logits(masked_sequence=sequence)
-        logits = torch.tensor(logits)
+        logits = torch.as_tensor(logits)
         
         log_likelihood = torch.log_softmax(logits, dim=-1)
 

@@ -6,6 +6,7 @@ from ablang2.models.ablang2.vocab import ablang_vocab as TOK_TO_ID
 from tqdm import tqdm
 import numpy as np
 from pathlib import Path
+from mber.utils.runtime import resolve_aux_device
 from .plm_model_bases import ProteinLanguageModel, download_from_s3
 import os
 from urllib.parse import urlparse
@@ -24,34 +25,41 @@ class AbLang2Model(ProteinLanguageModel):
         model_to_use: str = "ablang2-paired",
         model: Optional[nn.Module] = None,
         tokenizer: Optional[nn.Module] = None,
-        device: str = "cuda" if torch.cuda.is_available() else "cpu",
+        device: Optional[str] = None,
         ncpu: int = 1,
         random_init: bool = False,
         checkpoint_path: Optional[str] = None,
     ):
         """Initialize AbLang2 model and tokenizer."""
-        pretrained = ablang2.pretrained(
-            model_to_use=model_to_use,
-            random_init=random_init,
-            ncpu=ncpu,
-            device=device,
-        )
-        
+        device = resolve_aux_device() if device is None else str(device)
+        pretrained = None
+        if model is None or tokenizer is None:
+            pretrained = ablang2.pretrained(
+                model_to_use=model_to_use, random_init=random_init, ncpu=ncpu, device=device
+            )
         self.model = model if model is not None else pretrained.AbLang
         self.tokenizer = tokenizer if tokenizer is not None else pretrained.tokenizer
-        self.device = device
-        self.pretrained = pretrained
+        self.pretrained = pretrained if model is None else None
+        self.to_device(device)
 
         if checkpoint_path:
             print("Loading model checkpoint...")
             local_checkpoint_path = download_from_s3(checkpoint_path)
-            checkpoint = torch.load(local_checkpoint_path)
+            checkpoint = torch.load(local_checkpoint_path, map_location=self.device)
             checkpoint = {k: v for k, v in checkpoint.items() if k.startswith('ablang.')}
             checkpoint = {k.replace('ablang.', ''): v for k, v in checkpoint.items()}
             self.model.load_state_dict(checkpoint)
 
         self.model.eval()
         
+    def to_device(self, device: str) -> "AbLang2Model":
+        super().to_device(device)
+        if self.pretrained is not None:
+            self.pretrained.used_device = torch.device(device)
+            if hasattr(self.pretrained, "device"):
+                self.pretrained.device = self.device
+        return self
+
     def _ablang_forward(
         self,
         tokens: torch.Tensor,
@@ -91,6 +99,7 @@ class AbLang2Model(ProteinLanguageModel):
             Logits for each position as either numpy array or torch tensor
             of shape (sequence_length, vocab_size)
         """
+        self._require_model()
         # Add pipes if needed
         processed_seq = self._ensure_pipe(masked_sequence)
         
@@ -115,6 +124,7 @@ class AbLang2Model(ProteinLanguageModel):
             return logits.cpu().numpy()
         return logits
 
+    @torch.no_grad()
     def sample_sequences(
         self,
         masked_sequence: str,
@@ -161,6 +171,7 @@ class AbLang2Model(ProteinLanguageModel):
         **kwargs
     ) -> Dict[str, Union[np.ndarray, torch.Tensor]]:
         """Get embeddings for sequences."""
+        self._require_model()
         if isinstance(sequences, str):
             sequences = [sequences]
             

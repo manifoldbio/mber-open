@@ -19,10 +19,6 @@ class EvaluationModule(BaseEvaluationModule):
         loss_config: LossConfig,
         evaluation_config: EvaluationConfig,
         environment_config: EnvironmentConfig,
+        **kwargs,
     ) -> None:
-        super().__init__(model_config, loss_config, evaluation_config, environment_config)
-        
-        # VHH-specific initializations can be added here
-        
-    # Override methods as needed for VHH-specific functionality
-    # For now, we're inheriting everything from the base class
+        super().__init__(model_config, loss_config, evaluation_config, environment_config, **kwargs)

@@ -50,6 +50,20 @@ pip install -e protocols
 bash download_weights.sh
 ```
 
+### Optional AF2-Multimer acceleration
+
+Run `pip install -e ".[accel]"` from the repository root to install `ariax-formers`.
+By default, mBER enables the ColabDesign plugin for AF2-Multimer design and
+evaluation when available. A missing package is silent in `auto` mode.
+Use `--ariax-formers on` to require acceleration or `--ariax-formers off` to
+disable it. `AFM_DISABLE=1` takes precedence. See the [VHH CLI guide](protocols/src/mber_protocols/stable/VHH_binder_design/VHH_CLI.md#runtime-options)
+for backend and settings options. Some CUDA systems require `nvcc` on first use.
+
+The optional package has a separate license, `LicenseRef-AriaxBio-SAL-1.2`.
+Review its [LICENSE](https://github.com/cytokineking/ariax-formers/blob/main/LICENSE)
+and [AGENTS.md](https://github.com/cytokineking/ariax-formers/blob/main/AGENTS.md)
+for commercial-use and AI provider restrictions before enabling it.
+
 ### Docker
 
 For containerized usage with GPU support, see the [Docker guide](./docker/README.md).

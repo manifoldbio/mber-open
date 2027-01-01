@@ -4,13 +4,16 @@ from typing import Optional, Union
 import torch
 import numpy as np
 
+from mber.utils.runtime import resolve_aux_device
+
+
 class ESMFoldModel(ProteinFoldingModel):
     """ESMFold implementation of the ProteinFoldingModel interface."""
 
     def __init__(
         self,
         model_name: str = "facebook/esmfold_v1",
-        device: str = "cuda" if torch.cuda.is_available() else "cpu",
+        device: Optional[str] = None,
         chunk_size: int = 128,
         num_recycles: int = 4,
         model = None,
@@ -25,8 +28,8 @@ class ESMFoldModel(ProteinFoldingModel):
             num_recycles: Number of recycles to use for structure prediction
             model: Optional pre-loaded model instance
         """
+        device = resolve_aux_device() if device is None else str(device)
         self.model_name = model_name
-        self.device = device
         self.chunk_size = chunk_size
         self.num_recycles = num_recycles
         
@@ -35,13 +38,12 @@ class ESMFoldModel(ProteinFoldingModel):
             try:
                 from transformers import EsmForProteinFolding
                 print(f"Loading ESMFold model {model_name} on {device}...")
-                self.model = EsmForProteinFolding.from_pretrained(model_name, use_safetensors=False)
-                self.model.to(device)
+                model = EsmForProteinFolding.from_pretrained(model_name, use_safetensors=False)
             except ImportError:
                 raise ImportError("Failed to import EsmForProteinFolding from transformers. "
                                  "Please install transformers: pip install transformers")
-        else:
-            self.model = model
+        self.model = model
+        self.to_device(device)
             
         # Set to evaluation mode
         self.model.eval()
@@ -63,6 +65,7 @@ class ESMFoldModel(ProteinFoldingModel):
         Returns:
             Path to the saved PDB file
         """
+        model = self._require_model()
         # Ensure output_pdb_path is a Path object
         if isinstance(output_pdb_path, str):
             output_pdb_path = Path(output_pdb_path)
@@ -83,7 +86,7 @@ class ESMFoldModel(ProteinFoldingModel):
             # Note: The transformers implementation automatically takes care of batching
             # and other details, but we could add custom chunking for very long sequences if needed
             
-            outputs = self.model.infer_pdb(
+            outputs = model.infer_pdb(
                 seqs=clean_sequence,
             )
             
@@ -107,12 +110,13 @@ class ESMFoldModel(ProteinFoldingModel):
         Returns:
             Dictionary with confidence metrics
         """
+        model = self._require_model()
         # Clean sequence
         clean_sequence = ''.join(c for c in sequence if c.isalpha())
         
         with torch.no_grad():
             # Process with model
-            outputs = self.model(
+            outputs = model(
                 sequences=[clean_sequence],
                 num_recycles=self.num_recycles,
                 return_confidence=True,

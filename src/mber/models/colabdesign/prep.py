@@ -1,13 +1,67 @@
 # _prep_binder is adapted from ColabDesign (github.com/sokrypton/ColabDesign @ d024c4e,
 # colabdesign/af/prep.py) by Sergey Ovchinnikov, under the Beerware license; see
 # THIRD_PARTY_NOTICES.md.
-from colabdesign.af.prep import _af_prep, prep_pdb, make_fixed_size, prep_pos, get_multi_id
+from copy import deepcopy
+import weakref
+
+from mber.utils.runtime import preserve_xla_flags
+
+with preserve_xla_flags():
+    from colabdesign.af.prep import _af_prep, prep_pdb, make_fixed_size, prep_pos, get_multi_id
+    from colabdesign.shared.utils import copy_dict
 
 import numpy as np
+
+
+def _callback_token(fn):
+    # Compare by identity without keeping callbacks alive or trusting recycled ids.
+    try:
+        return id(fn), weakref.ref(fn)
+    except TypeError:
+        return object()  # Rebuild conservatively for non-weakrefable callables.
+
 
 class _mber_af_prep(_af_prep):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+
+    def _callback_sig(self):
+        callbacks = self._callbacks["model"]
+        return tuple(tuple(_callback_token(fn) for fn in callbacks.get(stage, ()))
+                     for stage in ("pre", "post", "loss"))
+
+    def _prep_model(self, rebuild_model=False, **kwargs):
+        """Reuse compiled functions, but always restart with fresh trajectory state."""
+        subbatch = 4 if sum(self._lengths) > 384 else None
+        self._cfg.model.global_config.subbatch_size = subbatch
+        # JAX sees the total length, but callbacks can capture the chain boundaries.
+        static_args = ("recycle_mode", "use_multimer", "use_templates", "use_mlm",
+                       "debug", "redesign", "copies", "repeat", "homooligomer")
+        signature = (self.protocol, tuple(self._lengths[:-1]), self._callback_sig(),
+                     tuple(self._args.get(key) for key in static_args))
+
+        if (
+            rebuild_model
+            or getattr(self, "_model", None) is None
+            or signature != getattr(self, "_built_model_sig", None)
+            or self._cfg != self._built_cfg
+        ):
+            # RunModel retains its config until tracing. Keep gradients unbatched
+            # even when the forward pass needs a smaller subbatch.
+            cfg = deepcopy(self._cfg)
+            if subbatch is None:
+                model = self._get_model(cfg)
+            else:
+                grad_cfg = deepcopy(cfg)
+                grad_cfg.model.global_config.subbatch_size = None
+                model = self._get_model(grad_cfg)
+                model["fn"] = self._get_model(cfg)["fn"]
+            self._model = model
+            self._built_cfg = cfg
+            self._built_model_sig = signature
+
+        self._opt = copy_dict(self.opt)
+        self.restart(**kwargs)
 
     def _prep_binder(self, pdb_filename,
                    target_chain="A", binder_len=50,                                         
@@ -66,6 +120,8 @@ class _mber_af_prep(_af_prep):
         # gather hotspot info
         if hotspot is not None:
             self.opt["hotspot"] = prep_pos(hotspot, **self._pdb["idx"])["pos"]
+        else:
+            self.opt.pop("hotspot", None)
 
         if redesign:
             # binder redesign

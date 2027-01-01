@@ -1,10 +1,14 @@
+from __future__ import annotations
+
 import argparse
+from copy import deepcopy
+from dataclasses import replace
 import csv
 import json
 import os
 import sys
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 try:
     import yaml  # type: ignore
@@ -12,18 +16,10 @@ try:
 except Exception:
     _HAS_YAML = False
 
-from mber_protocols.stable.VHH_binder_design.config import (
-    TemplateConfig,
-    ModelConfig,
-    LossConfig,
-    TrajectoryConfig,
-    EnvironmentConfig,
-    EvaluationConfig,
-)
-from mber_protocols.stable.VHH_binder_design.template import TemplateModule
-from mber_protocols.stable.VHH_binder_design.trajectory import TrajectoryModule
-from mber_protocols.stable.VHH_binder_design.evaluation import EvaluationModule
-from mber_protocols.stable.VHH_binder_design.state import DesignState, TemplateData
+from mber_protocols.stable.VHH_binder_design.pipeline import _modules, _new_state, _run_trajectory
+
+if TYPE_CHECKING:
+    from mber_protocols.stable.VHH_binder_design.state import DesignState
 
 
 DEFAULT_MASKED_VHH = (
@@ -46,6 +42,11 @@ def _load_settings(path: str) -> Dict[str, Any]:
 
 def _ensure_dir(path: str) -> None:
     os.makedirs(path, exist_ok=True)
+
+
+def _next_template_data(inputs):
+    """Copy mutable inputs verbatim, with separate logs and timings for each run."""
+    return deepcopy(replace(inputs, logs=[], timings={}))
 
 
 def _normalize_hotspots(hotspots: Optional[Any]) -> Optional[str]:
@@ -147,7 +148,7 @@ def _append_csv(
         ])
 
 
-def _parse_args() -> argparse.Namespace:
+def _parse_args(argv=None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         "mber-vhh",
         description=(
@@ -173,8 +174,36 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--no-animations", action="store_true", help="Skip saving animated trajectory HTML files to save space")
     p.add_argument("--no-pickle", action="store_true", help="Skip saving design_state.pickle files to save space")
     p.add_argument("--no-png", action="store_true", help="Skip saving PNG plots (e.g., pssm_logits.png) to save space")
+    p.add_argument(
+        "--relax-accepted-only",
+        action="store_true",
+        default=False,
+        help="Skip AMBER relaxation for candidates failing pre-relax iPTM/pLDDT filters",
+    )
+    p.add_argument(
+        "--aux-device",
+        choices=["auto", "cuda", "cpu"],
+        default="auto",
+        help="Device for auxiliary PyTorch models (ESM2/NBB2): auto, cuda, or cpu (default auto)",
+    )
+    p.add_argument(
+        "--ariax-formers",
+        choices=["auto", "on", "off"],
+        default=None,
+        help="Optional ariax-formers AF2-Multimer acceleration: auto, on, or off (default auto)",
+    )
+    p.add_argument(
+        "--ariax-backend",
+        choices=["auto", "cuda", "tpu", "metal"],
+        default=None,
+        help="Backend for optional ariax-formers acceleration: auto, cuda, tpu, or metal (default auto)",
+    )
     p.add_argument("--interactive", action="store_true", help="Prompt for required values with defaults shown")
-    return p.parse_args()
+    args = p.parse_args(argv)
+    # Keep an explicit --ariax-formers auto distinct from an omitted flag.
+    args.settings_cfg = _load_settings(args.settings) if args.settings else {}
+    args.ariax_formers, args.ariax_backend = _resolve_afm_opts(args, args.settings_cfg)
+    return args
 
 
 def _prompt(text: str, default: Optional[str] = None) -> str:
@@ -248,9 +277,22 @@ def _merge_flags_into_cfg(args: argparse.Namespace) -> Optional[Dict[str, Any]]:
     return cfg
 
 
-def _load_cfg_from_settings(path: str) -> Dict[str, Any]:
-    raw = _load_settings(path)
-    return raw
+def _resolve_afm_opts(args: argparse.Namespace, cfg: Dict[str, Any]) -> tuple[str | bool, str]:
+    section = cfg.get("acceleration") or {}
+    if not isinstance(section, dict):
+        raise ValueError("The acceleration setting must be a mapping.")
+
+    def option(flag, key, alias):
+        if flag is not None:
+            return flag
+        for settings in (section, cfg):
+            for name in (key, alias):
+                if settings.get(name) is not None:
+                    return settings[name]
+        return "auto"
+
+    return (option(args.ariax_formers, "ariax_formers", "afm_af2"),
+            option(args.ariax_backend, "ariax_backend", "afm_backend"))
 
 
 def _build_state_from_cfg(cfg: Dict[str, Any]) -> Dict[str, Any]:
@@ -276,14 +318,9 @@ def _build_state_from_cfg(cfg: Dict[str, Any]) -> Dict[str, Any]:
     # Use provided masked sequence or default
     masked_sequence = binder.get("masked_sequence") or DEFAULT_MASKED_VHH
     
-    state = DesignState(
-        template_data=TemplateData(
-            target_id=str(tgt["pdb"]),
-            target_name=target_name,
-            masked_binder_seq=masked_sequence,
-            region=region,
-            target_hotspot_residues=hotspots,
-        )
+    state = _new_state(
+        target_id=str(tgt["pdb"]), target_name=target_name, masked_binder_seq=masked_sequence,
+        region=region, target_hotspot_residues=hotspots,
     )
 
     return {
@@ -299,53 +336,9 @@ def _build_state_from_cfg(cfg: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _run_one_trajectory(state: DesignState) -> DesignState:
-    template_cfg = TemplateConfig()
-    model_cfg = ModelConfig()
-    loss_cfg = LossConfig()
-    traj_cfg = TrajectoryConfig()
-    env_cfg = EnvironmentConfig()
-    eval_cfg = EvaluationConfig()
-
-    tmpl = TemplateModule(template_cfg, env_cfg)
-    tmpl.setup(state)
-    state = tmpl.run(state)
-    tmpl.teardown(state)
-
-    traj = TrajectoryModule(model_cfg, loss_cfg, traj_cfg, env_cfg)
-    traj.setup(state)
-    state = traj.run(state)
-    traj.teardown(state)
-
-    ev = EvaluationModule(model_cfg, loss_cfg, eval_cfg, env_cfg)
-    ev.setup(state)
-    state = ev.run(state)
-    ev.teardown(state)
-
-    return state
-
-
-def _accept_binders(state: DesignState, min_iptm: float, min_plddt: float) -> Dict[int, Dict[str, Any]]:
-    accepted: Dict[int, Dict[str, Any]] = {}
-    binders = state.evaluation_data.binders or []
-    for idx, b in enumerate(binders):
-        try:
-            b_i_ptm = getattr(b, "i_ptm", None)
-            b_plddt = getattr(b, "plddt", None)
-            if b_i_ptm is None or b_plddt is None:
-                continue
-            if float(b_i_ptm) >= min_iptm and float(b_plddt) >= min_plddt:
-                accepted[idx] = {
-                    "seq": getattr(b, "binder_seq", None),
-                    "i_ptm": float(b_i_ptm),
-                    "plddt": float(b_plddt),
-                    "ptm": getattr(b, "ptm", None),
-                    "complex_pdb": getattr(b, "complex_pdb", None),
-                    "relaxed_pdb": getattr(b, "relaxed_pdb", None),
-                }
-        except Exception:
-            continue
-    return accepted
+def _passes_filters(binder, min_iptm: float, min_plddt: float) -> bool:
+    return (binder.i_ptm is not None and binder.plddt is not None
+            and float(binder.i_ptm) >= min_iptm and float(binder.plddt) >= min_plddt)
 
 
 def _save_run_state(output_dir: str, state: DesignState, skip_animations: bool = False, skip_pickle: bool = False, skip_png: bool = False) -> str:
@@ -367,7 +360,7 @@ def main() -> None:
     args = _parse_args()
 
     if args.settings:
-        cfg = _load_cfg_from_settings(args.settings)
+        cfg = args.settings_cfg
     elif args.interactive:
         cfg = _collect_interactive()
     else:
@@ -384,16 +377,20 @@ def main() -> None:
         else:
             cfg = flags_cfg
 
+    from mber.utils.afm import configure_afm_pre_jax
+
+    acceleration = dict(afm_af2=args.ariax_formers, afm_backend=args.ariax_backend)
+    configure_afm_pre_jax(acceleration)
     built = _build_state_from_cfg(cfg)
     output_dir = built["output_dir"]
     num_accepted = built["num_accepted"]
     max_trajectories = built["max_trajectories"]
     min_iptm = built["min_iptm"]
     min_plddt = built["min_plddt"]
-    state: DesignState = built["state"]
-    skip_animations = built["skip_animations"]
-    skip_pickle = built["skip_pickle"]
-    skip_png = built["skip_png"]
+    state = built["state"]
+    skip_animations = args.no_animations or built["skip_animations"]
+    skip_pickle = args.no_pickle or built["skip_pickle"]
+    skip_png = args.no_png or built["skip_png"]
 
     _ensure_dir(output_dir)
     accepted_csv = os.path.join(output_dir, "accepted.csv")
@@ -414,53 +411,43 @@ def main() -> None:
         f"Running VHH design: output={output_dir}, chains={state.template_data.region}, hotspots={state.template_data.target_hotspot_residues or 'None'}, "
         f"target_accepted={num_accepted}, existing={existing_accepted}, remaining={remaining_needed}, "
         f"max_trajectories={max_trajectories} (default {DEFAULT_MAX_TRAJ}), "
-        f"min_iptm={min_iptm} (default {DEFAULT_MIN_IPTM}), min_plddt={min_plddt} (default {DEFAULT_MIN_PLDDT})"
+        f"min_iptm={min_iptm} (default {DEFAULT_MIN_IPTM}), min_plddt={min_plddt} (default {DEFAULT_MIN_PLDDT}), "
+        f"relax_accepted_only={args.relax_accepted_only}, aux_device={args.aux_device}"
     )
 
-    accepted_count = 0
-    traj_count = 0
+    def accept(binder):
+        return _passes_filters(binder, min_iptm, min_plddt)
 
-    while accepted_count < remaining_needed and traj_count < max_trajectories:
-        traj_count += 1
-        run_state = _run_one_trajectory(state)
+    accepted_count = traj_count = 0
+    # Only inputs survive a trajectory. Preserve the first automatically chosen hotspots.
+    inputs = state.template_data
 
-        run_dir = _save_run_state(
-            output_dir,
-            run_state,
-            skip_animations=skip_animations,
-            skip_pickle=skip_pickle,
-            skip_png=skip_png,
-        )
-        traj_name = run_state.trajectory_data.trajectory_name or f"traj_{traj_count}"
+    with _modules(
+        aux_device=args.aux_device, generate_animation=not skip_animations,
+        relax_accepted_only=args.relax_accepted_only,
+        accept_binder=accept, **acceleration,
+    ) as (template, trajectory, evaluation):
+        while traj_count < max_trajectories and accepted_count < remaining_needed:
+            traj_count += 1
+            run_state = type(state)(template_data=_next_template_data(inputs))
+            run_state = _run_trajectory(run_state, template, trajectory, evaluation)
+            inputs.target_hotspot_residues = deepcopy(run_state.template_data.target_hotspot_residues)
+            _save_run_state(output_dir, run_state, skip_animations, skip_pickle, skip_png)
 
-        accepted = _accept_binders(run_state, min_iptm=min_iptm, min_plddt=min_plddt)
-
-        for idx, info in accepted.items():
-            saved_paths = _save_accepted_pdbs(
-                output_dir=output_dir,
-                trajectory_name=traj_name,
-                binder_index=idx,
-                i_ptm=float(info.get("i_ptm", 0.0)),
-                complex_pdb=info.get("complex_pdb"),
-                relaxed_pdb=info.get("relaxed_pdb"),
-            )
-            _append_csv(
-                accepted_csv,
-                trajectory_name=traj_name,
-                binder_index=idx,
-                binder_seq=info.get("seq"),
-                i_ptm=info.get("i_ptm"),
-                plddt=info.get("plddt"),
-                ptm=info.get("ptm"),
-                complex_path=saved_paths.get("complex"),
-                relaxed_path=saved_paths.get("relaxed"),
-            )
-            accepted_count += 1
-            if accepted_count >= remaining_needed:
-                break
-
-        # Prepare a fresh state for next trajectory (new seed handled internally)
-        state = DesignState(template_data=run_state.template_data)
+            name = run_state.trajectory_data.trajectory_name or f"traj_{traj_count}"
+            for idx, binder in enumerate(run_state.evaluation_data.binders):
+                if accepted_count >= remaining_needed:
+                    break
+                if not accept(binder):
+                    continue
+                paths = _save_accepted_pdbs(
+                    output_dir, name, idx, float(binder.i_ptm), binder.complex_pdb, binder.relaxed_pdb,
+                )
+                _append_csv(
+                    accepted_csv, name, idx, binder.binder_seq, float(binder.i_ptm),
+                    float(binder.plddt), binder.ptm, paths["complex"], paths["relaxed"],
+                )
+                accepted_count += 1
 
     total_accepted = existing_accepted + accepted_count
     print(f"Accepted designs: {accepted_count} new + {existing_accepted} existing = {total_accepted} total after {traj_count} trajectories. Results in {output_dir}")

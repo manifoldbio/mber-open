@@ -1,43 +1,59 @@
+from functools import cached_property
 import torch
 import torch.nn as nn
 import numpy as np
-import pandas as pd
-from typing import Optional, List, Tuple, Dict, Union
-from transformers import AutoTokenizer, PreTrainedTokenizerBase
-from transformers import EsmForMaskedLM
-from transformers import BatchEncoding
-from tqdm import tqdm
-from pathlib import Path
-import logomaker
-import matplotlib.pyplot as plt
+from typing import Optional, List, Dict, Union
+from transformers import AutoTokenizer, EsmForMaskedLM, PreTrainedTokenizerBase
+
+from mber.utils.runtime import resolve_aux_device
 from .plm_model_bases import ProteinLanguageModel, download_from_s3
 
-tokenizer = AutoTokenizer.from_pretrained("facebook/esm2_t33_650M_UR50D", use_safetensors=False)
 
 class ESM2Model(ProteinLanguageModel):
     """ESM2 implementation of the ProteinLanguageModel interface."""
 
-    id_to_tok = {v: k for k, v in tokenizer.get_vocab().items()}
-    tok_to_id = tokenizer.get_vocab()
-    
+    _tokenizer_cache: Dict[str, PreTrainedTokenizerBase] = {}
+
+    @classmethod
+    def _get_cached_tokenizer(cls, model_name: str) -> PreTrainedTokenizerBase:
+        if model_name not in cls._tokenizer_cache:
+            cls._tokenizer_cache[model_name] = AutoTokenizer.from_pretrained(
+                model_name, use_safetensors=False
+            )
+        return cls._tokenizer_cache[model_name]
+
+    @cached_property
+    def tok_to_id(self) -> dict:
+        self._require_model()
+        return self.tokenizer.get_vocab()
+
+    @cached_property
+    def id_to_tok(self) -> dict:
+        return {v: k for k, v in self.tok_to_id.items()}
+
+    def release(self) -> None:
+        super().release()
+        self.__dict__.pop("tok_to_id", None)
+        self.__dict__.pop("id_to_tok", None)
+
     def __init__(
         self,
         pretrained_model_name_or_path: str = "facebook/esm2_t33_650M_UR50D",
         model: Optional[nn.Module] = None,
         tokenizer: Optional[PreTrainedTokenizerBase] = None,
-        device: str = "cuda" if torch.cuda.is_available() else "cpu",
+        device: Optional[str] = None,
         checkpoint_path = None,
     ):
         """Initialize ESM2 model and tokenizer."""
+        device = resolve_aux_device() if device is None else str(device)
         if model is None:
             model = EsmForMaskedLM.from_pretrained(pretrained_model_name_or_path, use_safetensors=False)
         if tokenizer is None:
-            tokenizer = AutoTokenizer.from_pretrained(pretrained_model_name_or_path, use_safetensors=False)
+            tokenizer = self._get_cached_tokenizer(pretrained_model_name_or_path)
 
         self.model = model
         self.tokenizer = tokenizer
-        self.device = device
-        self.model.to(device)
+        self.to_device(device)
         
         # Cache amino acid tokens for sampling
         self.aa_tokens = [self.tokenizer.convert_tokens_to_ids(aa) for aa in 
@@ -46,7 +62,7 @@ class ESM2Model(ProteinLanguageModel):
         
         if checkpoint_path:
             local_checkpoint_path = download_from_s3(checkpoint_path)
-            checkpoint = torch.load(local_checkpoint_path)
+            checkpoint = torch.load(local_checkpoint_path, map_location=self.device)
             # checkpoint state dict contains the spurious key "esm.embeddings.position_ids". remove it.
             # checkpoint = {k: v for k, v in checkpoint.items() if not k.startswith('esm.embeddings.position_ids')}
             self.model.load_state_dict(checkpoint)
@@ -63,6 +79,7 @@ class ESM2Model(ProteinLanguageModel):
             numpy array of shape (sequence_length, num_amino_acids) containing logits
             for each position and possible amino acid
         """
+        self._require_model()
         self.model.eval()
         
         # Replace * with mask token
@@ -93,6 +110,7 @@ class ESM2Model(ProteinLanguageModel):
         
         return logits
 
+    @torch.no_grad()
     def sample_sequences(self, 
                         masked_sequence: str,
                         num_samples: int = 1,
@@ -102,10 +120,7 @@ class ESM2Model(ProteinLanguageModel):
         # Find masked positions
         mask_positions = [i for i, c in enumerate(masked_sequence) if c =='*']
 
-        # replace all '*' with mask tokens
-        masked_sequence_input = masked_sequence.replace('*', self.tokenizer.mask_token)
-
-        logits = self.get_logits(masked_sequence_input, as_numpy=False)
+        logits = self.get_logits(masked_sequence, as_numpy=False)
         
         # Get logits only for amino acid tokens at masked positions
         mask_logits = logits[mask_positions][:, self.aa_tokens]

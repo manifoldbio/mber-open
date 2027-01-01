@@ -27,6 +27,10 @@ class BaseTemplateConfig:
     target_chain: str = "A"
     binder_chain: str = "H"
 
+    # Execution and caching parameters
+    aux_device: Literal["auto", "cuda", "cpu"] = "auto"
+    cache_target: bool = True
+
 
 @dataclass
 class BaseModelConfig:
@@ -91,6 +95,9 @@ class BaseTrajectoryConfig:
     optimizer_weight_lr_power: float = 2.0  # Weight learning rate power for schedule_free
     optimizer_warmup_steps: Optional[int] = None  # Warmup steps for schedule_free
 
+    generate_animation: bool = True
+    reuse_model: bool = True
+
 
 @dataclass
 class BaseEvaluationConfig:
@@ -101,11 +108,16 @@ class BaseEvaluationConfig:
     plm_model: str = "esm2-650M"
 
     # AMBER relax_me parameters
-    use_gpu: bool = False
+    use_gpu: Optional[bool] = None  # Auto-select OpenMM CUDA unless the environment requests CPU.
     max_iterations: int = 0
     tolerance: float = 2.39
     stiffness: float = 10.0
     max_outer_iterations: int = 3
+
+    # Execution and caching parameters
+    aux_device: Literal["auto", "cuda", "cpu"] = "auto"
+    reuse_model: bool = True
+    relax_accepted_only: bool = False
 
 
 @dataclass
@@ -113,3 +125,5 @@ class BaseEnvironmentConfig:
     """Base configuration for environment."""
     af_params_dir: str = "~/.mber/af_params"
     device: str = "cuda:0"
+    afm_af2: Union[str, bool] = "auto"
+    afm_backend: str = "auto"

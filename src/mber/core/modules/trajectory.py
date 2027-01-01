@@ -3,38 +3,30 @@ Base module for trajectory optimization in protein design.
 This provides the core functionality that specific trajectory modules can inherit.
 """
 
-import copy
-import os
-import numpy as np
-import jax
-from typing import Optional, List, Dict, Union, Callable, Tuple, Any
-import torch
+from typing import Optional
 
-from mber.core.modules.base import BaseModule
+import numpy as np
+
+from mber.core.modules.base import _BaseAFModule
 from mber.core.modules.config import (
     BaseModelConfig,
     BaseLossConfig,
     BaseTrajectoryConfig,
     BaseEnvironmentConfig,
 )
-from mber.core.data.state import DesignState, TrajectoryData
-from mber.models.colabdesign.model import AFModel
-from mber.models.colabdesign.loss import (
-    add_rg_loss,
-    add_i_ptm_loss,
-    add_hbond_loss,
-    add_salt_bridge_loss,
-)
+from mber.core.data.state import DesignState
 from mber.models.plm import PLM_MODELS
 from mber.utils.plm_utils import generate_bias_unmasked
 from mber.utils.timing_utils import timer, time_method
 
 
-class BaseTrajectoryModule(BaseModule):
+class BaseTrajectoryModule(_BaseAFModule):
     """
     Base module for trajectory optimization in protein design.
     This provides the core functionality that specific trajectory modules can inherit.
     """
+
+    _model_attr = "af_model"
 
     def __init__(
         self,
@@ -42,15 +34,17 @@ class BaseTrajectoryModule(BaseModule):
         loss_config: BaseLossConfig,
         trajectory_config: BaseTrajectoryConfig,
         environment_config: BaseEnvironmentConfig,
+        keep_models: bool = False,
     ) -> None:
         # Initialize the base module
         super().__init__(
             config=trajectory_config,
             environment_config=environment_config,
             verbose=True,
-            name="TrajectoryModule"
+            name="TrajectoryModule",
+            keep_models=keep_models,
         )
-        
+
         # Store configs for specific access
         self.model_config = model_config
         self.loss_config = loss_config
@@ -60,33 +54,36 @@ class BaseTrajectoryModule(BaseModule):
         self.af_model = None
         self.esm_model = None
         self.pssm_logits = None
+        self._compiled_shapes = set()
 
-    @time_method()
     def setup(
-        self,
-        design_state: DesignState,
-        debug: bool = False,
-        force_model_setup: bool = False,
+        self, design_state: DesignState, debug: bool = False, force_model_setup: bool = False,
     ) -> None:
         """Set up models, trajectories, and loss functions."""
-        self._setup_logging()
-
-        if self.af_model is None or force_model_setup:
-            with timer("Setup models", self._log, design_state.trajectory_data.timings):
+        self.pssm_logits = None
+        data = design_state.trajectory_data
+        data.early_stop = False
+        data.trajectory_complete = False
+        data.metrics = []
+        data.best_pdb = None
+        data.final_seqs = []
+        data.updated_bias = None
+        data.pssm_logits = None
+        data.animated_trajectory = None
+        data.step_timings = {}
+        with self._setup_stage(data):
+            timings = data.timings
+            if force_model_setup:
+                self._loaded_af_sig = None
+            with timer("Setup models", self._log, timings):
                 self._setup_models(design_state, debug=debug)
-
-        with timer("Setup trajectory", self._log, design_state.trajectory_data.timings):
-            self._setup_trajectory(design_state)
-
-        with timer("Setup optimizer", self._log, design_state.trajectory_data.timings):
-            self._setup_optimizer(design_state)
-
-        with timer("Setup loss", self._log, design_state.trajectory_data.timings):
-            self._setup_loss()
-
-        # Precompile model to avoid JIT delays during design
-        with timer("Precompile model", self._log, design_state.trajectory_data.timings):
-            self._precompile_model()
+            with timer("Setup trajectory", self._log, timings):
+                self._setup_trajectory(design_state)
+            with timer("Setup optimizer", self._log, timings):
+                self._setup_optimizer(design_state)
+            self._configure_loss(self.af_model)
+            with timer("Precompile model", self._log, timings):
+                self._precompile_model(design_state)
 
     @time_method()
     def run(self, design_state: DesignState) -> DesignState:
@@ -114,18 +111,18 @@ class BaseTrajectoryModule(BaseModule):
 
         return design_state
 
-    @time_method()
-    def teardown(self, design_state: DesignState) -> None:
-        """Clean up resources and update design state."""
-        with timer(
-            "Update design state", self._log, design_state.trajectory_data.timings
-        ):
-            self._update_design_state(design_state)
+    def teardown(self, design_state: Optional[DesignState] = None, release_shared: bool = False) -> None:
+        try:
+            if design_state is not None:
+                with timer("Update design state", self._log, design_state.trajectory_data.timings):
+                    self._update_design_state(design_state)
+        finally:
+            self.pssm_logits = None
+            super().teardown(design_state, release_shared)
 
-        self._stop_logging(design_state)
-        self._save_configuration_data(design_state)
-
-        self._log("Trajectory module teardown complete")
+    def _reset_af_model(self):
+        self._compiled_shapes.clear()
+        super()._reset_af_model()
 
     @time_method()
     def _setup_optimizer(self, design_state: DesignState) -> None:
@@ -160,79 +157,24 @@ class BaseTrajectoryModule(BaseModule):
         
         self._log(f"Configured optimizer: {optimizer_type}")
 
-    @time_method()
     def _setup_models(self, design_state: DesignState, debug: bool = False) -> None:
-        """Initialize models needed for trajectory optimization."""
-        with timer(
-            "Initialize AF model", self._log, design_state.trajectory_data.timings
-        ):
-            self._log("Initializing AlphaFold model for design")
-            self.af_model = AFModel(
-                protocol="binder",
-                debug=debug,
-                data_dir=self.environment_config.af_params_dir,
-                use_multimer=self.model_config.use_multimer_design,
-                num_recycles=self.model_config.num_recycles_design,
-                best_metric="loss",
-            )
-
-        if self.trajectory_config.update_esm_bias:
-            with timer(
-                "Initialize ESM model", self._log, design_state.trajectory_data.timings
-            ):
-                self._log("Initializing ESM model for bias updates")
-                self.esm_model = PLM_MODELS[self.trajectory_config.plm_model](device="cpu")
-
-    def _setup_loss(self) -> None:
-        """Setup and configure loss functions."""
-        # Configure main weight parameters
-        self.af_model.opt["weights"].update(
-            {
-                "dgram_cce": 0.0,
-                "rmsd": 0.0,
-                "fape": 0.0,
-                "plddt": self.loss_config.weights_plddt,
-                "con": self.loss_config.weights_con_intra,
-                "i_con": self.loss_config.weights_con_inter,
-                "pae": self.loss_config.weights_pae_intra,
-                "i_pae": self.loss_config.weights_pae_inter,
-                "rg": self.loss_config.weights_rg,
-                "hbond": self.loss_config.weights_hbond,
-                "salt_bridge": self.loss_config.weights_salt_bridge,
-                "seq_ent": self.loss_config.weights_seq_ent,
-            }
+        cfg = self.model_config
+        self.af_model = self._prepare_model(
+            models=cfg.design_models, multimer=cfg.use_multimer_design,
+            recycles=cfg.num_recycles_design, debug=debug,
         )
-
-        # Configure contact parameters
-        self.af_model.opt["con"].update(
-            {
-                "num": self.loss_config.intra_contact_number,
-                "cutoff": self.loss_config.intra_contact_distance,
-                "binary": False,
-                "seqsep": 9,
-            }
-        )
-
-        self.af_model.opt["i_con"].update(
-            {
-                "num": self.loss_config.inter_contact_number,
-                "cutoff": self.loss_config.inter_contact_distance,
-                "binary": False,
-            }
-        )
-
-        # Add additional loss functions
-        add_rg_loss(self.af_model, self.loss_config.weights_rg)
-        add_i_ptm_loss(self.af_model, self.loss_config.weights_iptm)
-        add_hbond_loss(self.af_model, self.loss_config.weights_hbond)
-        add_salt_bridge_loss(self.af_model, self.loss_config.weights_salt_bridge)
+        self._design_models = self.af_model.map_model_indices(cfg.design_models)
+        if self.config.update_esm_bias:
+            self._load_aux_model("esm_model", self.config.plm_model, PLM_MODELS)
+        elif getattr(self, "esm_model", None) is not None:
+            self._detach_or_release("esm_model")
 
     @time_method()
     def _setup_trajectory(self, design_state: DesignState) -> None:
         """Set up trajectory optimization parameters."""
         # Initialize trajectory seed and name if not present
-        if not design_state.trajectory_data.seed:
-            seed = np.random.randint(1e6, 1e7 - 1)
+        if design_state.trajectory_data.seed is None:
+            seed = np.random.randint(1_000_000, 9_999_999)
             design_state.trajectory_data.seed = seed
             self._log(f"Generated random seed for trajectory: {seed}", level="info")
 
@@ -294,47 +236,34 @@ class BaseTrajectoryModule(BaseModule):
                 rm_binder_sc=rm_binder_sc,
             )
 
+        self._apply_initial_seq(design_state)
+
+    def _apply_initial_seq(self, design_state: DesignState) -> None:
         # Fix unmasked residues for pssm step
         self.af_model.opt["fix_binder_pos"] = (
             design_state.template_data.get_fix_pos() - 1
         )
 
-        # Convert binder bias to sequence probabilities
-        seq_probs = np.exp(design_state.template_data.binder_bias) / np.sum(
-            np.exp(design_state.template_data.binder_bias), axis=1, keepdims=True
-        )
+        bias = design_state.template_data.binder_bias
+        probs = np.exp(bias - bias.max(axis=1, keepdims=True))
+        self.af_model.set_seq(seq=probs / probs.sum(axis=1, keepdims=True), bias=bias)
 
-        # Set initial sequence and bias
-        self.af_model.set_seq(
-            seq=seq_probs, bias=design_state.template_data.binder_bias
-        )
-
-    @time_method()
-    def _precompile_model(self, design_state: Optional[DesignState] = None) -> None:
-        """Precompile model with dummy inputs to avoid JIT delays during design."""
-        self._log("Precompiling model for faster execution...")
-
-        # Make a copy of current inputs to restore later
-        original_inputs = self.af_model._inputs.copy()
-        original_params = self.af_model._params.copy()
-
-        # Run a dummy forward pass with backpropagation
+    def _precompile_model(self, design_state: DesignState) -> None:
+        """Warm up once per shape, then restart exactly as for a cache hit."""
+        model = self.af_model
+        shape = (model._target_len, model._binder_len)
+        if shape in self._compiled_shapes:
+            return
         try:
-            # Use a small number of iterations to trigger compilation
-            self.af_model.design(
-                iters=1,
-                models=self.model_config.design_models,
-                num_models=1,
-            )
-            self._log("Model precompilation complete")
-        except Exception as e:
-            self._log(
-                f"Precompilation failed (but we can continue): {e}", level="warning"
-            )
+            model.design(iters=1, models=self._design_models, num_models=1)
+            self._compiled_shapes.add(shape)
+        except Exception as exc:
+            self._log(f"Precompilation failed: {exc}", level="warning")
         finally:
-            # Restore original state
-            self.af_model._inputs = original_inputs
-            self.af_model._params = original_params
+            model.restart(seed=design_state.trajectory_data.seed, rm_aa=self.config.rm_aa)
+            self._apply_initial_seq(design_state)
+            self._setup_optimizer(design_state)
+            self._configure_loss(model)
 
     def _handle_early_stopping(self, design_state: DesignState) -> None:
         """Handle early stopping due to low iPTM."""
@@ -347,6 +276,8 @@ class BaseTrajectoryModule(BaseModule):
     @time_method()
     def _design_logits(self, design_state: DesignState) -> bool:
         """Run the design optimization phase to generate logits."""
+        design_models = self._design_models
+
         # First part of design with early stopping check
         self.af_model.design(
             iters=int(
@@ -355,7 +286,7 @@ class BaseTrajectoryModule(BaseModule):
             ),
             soft=0,
             e_soft=self.trajectory_config.early_stop_fraction,
-            models=self.model_config.design_models,
+            models=design_models,
             num_models=1,
             sample_models=True,
             save_best=True,
@@ -379,7 +310,7 @@ class BaseTrajectoryModule(BaseModule):
             ),
             soft=self.trajectory_config.early_stop_fraction,
             e_soft=1,
-            models=self.model_config.design_models,
+            models=design_models,
             num_models=1,
             sample_models=True,
             save_best=True,
@@ -391,7 +322,7 @@ class BaseTrajectoryModule(BaseModule):
             soft=1,
             temp=1,
             e_temp=1e-2,
-            models=self.model_config.design_models,
+            models=design_models,
             num_models=1,
             sample_models=True,
             save_best=True,
@@ -404,6 +335,7 @@ class BaseTrajectoryModule(BaseModule):
                 soft=1,
                 hard=1,
                 temp=1e-2,
+                models=design_models,
                 num_models=1,
                 sample_models=True,
                 dropout=False,
@@ -445,7 +377,7 @@ class BaseTrajectoryModule(BaseModule):
             soft_iters=0,
             hard_iters=self.trajectory_config.pssm_iters,
             tries=self.trajectory_config.greedy_tries,
-            models=self.model_config.design_models,
+            models=self._design_models,
             num_models=1,
             sample_models=True,
             ramp_models=False,
@@ -467,16 +399,21 @@ class BaseTrajectoryModule(BaseModule):
 
         design_state.trajectory_data.metrics = trajectory_metrics
 
-        # Get final sequences (unique PSSM sequences)
-        pssm_seqs = self.af_model.get_trajectory_seqs(as_str=True)[
-            -self.trajectory_config.pssm_iters :
-        ]
-        unique_pssm_seqs = list(set(pssm_seqs))
-        design_state.trajectory_data.final_seqs = unique_pssm_seqs
+        # Get final sequences (empty when early-stopped; unique PSSM sequences otherwise)
+        if design_state.trajectory_data.early_stop:
+            design_state.trajectory_data.final_seqs = []
+        else:
+            pssm_seqs = self.af_model.get_trajectory_seqs(as_str=True)[
+                -self.trajectory_config.pssm_iters :
+            ]
+            design_state.trajectory_data.final_seqs = list(dict.fromkeys(pssm_seqs))
 
         # Get best PDB and other outputs
         design_state.trajectory_data.best_pdb = self.af_model.save_pdb()
         design_state.trajectory_data.pssm_logits = self.pssm_logits
-        design_state.trajectory_data.animated_trajectory = self.af_model.animate()
+        if self.trajectory_config.generate_animation:
+            design_state.trajectory_data.animated_trajectory = self.af_model.animate()
+        else:
+            design_state.trajectory_data.animated_trajectory = None
 
         design_state.trajectory_data.trajectory_complete = True
