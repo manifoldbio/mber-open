@@ -3,38 +3,47 @@ Base module for evaluating designed protein binders.
 This provides the core functionality that specific evaluation modules can inherit.
 """
 
-import os
-import tempfile
 from pathlib import Path
-from typing import Optional, List, Dict, Union, Callable, Tuple, Any
-import torch
+import tempfile
+from typing import Callable, Optional
 
-from mber.core.modules.base import BaseModule
+from mber.core.modules.base import _BaseAFModule
 from mber.core.modules.config import (
     BaseModelConfig,
     BaseLossConfig,
     BaseEvaluationConfig,
     BaseEnvironmentConfig,
 )
-from mber.core.data.state import DesignState, BinderData, EvaluationData
-from mber.models.colabdesign.model import AFModel
-from mber.models.colabdesign.loss import (
-    add_rg_loss,
-    add_i_ptm_loss,
-    add_hbond_loss,
-    add_salt_bridge_loss,
-)
+from mber.core.data.state import DesignState, BinderData
+from mber.models.colabfold.relax import relax_me
 from mber.models.plm import PLM_MODELS
 from mber.models.folding import FOLDING_MODELS
-from mber.models.colabfold.relax import relax_me
+from mber.utils.pdb_utils import fold_binder
 from mber.utils.timing_utils import timer, time_method
-from colabdesign.shared.utils import copy_dict
 
-class BaseEvaluationModule(BaseModule):
+
+def _resolve_relax_use_gpu(requested: Optional[bool], env_device: Optional[str]) -> bool:
+    """Prefer OpenMM CUDA in auto mode unless the environment requests CPU."""
+    if requested is not None:
+        return bool(requested)
+    if (env_device or "").strip().lower() == "cpu":
+        return False
+    try:
+        import openmm
+
+        openmm.Platform.getPlatformByName("CUDA")
+    except Exception:
+        return False
+    return True
+
+
+class BaseEvaluationModule(_BaseAFModule):
     """
     Base module for evaluating designed protein binders.
     This provides the core functionality that specific evaluation modules can inherit.
     """
+
+    _model_attr = "af_complex_model"
 
     def __init__(
         self,
@@ -42,6 +51,10 @@ class BaseEvaluationModule(BaseModule):
         loss_config: BaseLossConfig,
         evaluation_config: BaseEvaluationConfig,
         environment_config: BaseEnvironmentConfig,
+        keep_models: bool = False,
+        shared_esm_model=None,
+        shared_folding_model=None,
+        accept_binder: Optional[Callable[[BinderData], bool]] = None,
     ) -> None:
         # Initialize the base module
         super().__init__(
@@ -49,6 +62,7 @@ class BaseEvaluationModule(BaseModule):
             environment_config=environment_config,
             verbose=True,
             name="EvaluationModule",
+            keep_models=keep_models,
         )
 
         # Store configs for specific access
@@ -58,185 +72,93 @@ class BaseEvaluationModule(BaseModule):
 
         # Initialize member variables
         self.af_complex_model = None
-        self.esm_model = None
-        self.pssm_logits = None
+        self.esm_model = self.monomer_folding_model = None
+        self._share_aux_model("esm_model", evaluation_config.plm_model, shared_esm_model)
+        self._share_aux_model(
+            "monomer_folding_model", evaluation_config.monomer_folding_model, shared_folding_model,
+        )
+        self.accept_binder = accept_binder
 
-    @time_method()
     def setup(self, design_state: DesignState) -> None:
-        """Set up models and evaluation parameters."""
-        self._setup_logging()
+        """Set up models and evaluation parameters for this trajectory."""
+        data = design_state.evaluation_data
+        data.evaluation_complete = False
+        data.binders = []
+        with self._setup_stage(data):
+            with timer("Setup models", self._log, data.timings):
+                self._setup_models(design_state)
+            with timer("Setup evaluation parameters", self._log, data.timings):
+                self._setup_evaluation(design_state)
+                self._configure_loss(self.af_complex_model)
 
-        with timer("Setup models", self._log, design_state.evaluation_data.timings):
-            self._setup_models(design_state)
-
-        with timer(
-            "Setup evaluation parameters",
-            self._log,
-            design_state.evaluation_data.timings,
-        ):
-            self._setup_evaluation(design_state)
-
-        with timer(
-            "Setup loss functions", self._log, design_state.evaluation_data.timings
-        ):
-            self._setup_loss()
+    def _should_relax(self, binder: BinderData) -> bool:
+        if not self.config.relax_accepted_only:
+            return True
+        if self.accept_binder is not None:
+            return self.accept_binder(binder)
+        return all(
+            limit is None or (score is not None and float(score) >= limit)
+            for score, limit in (
+                (binder.i_ptm, getattr(self.config, "min_iptm", None)),
+                (binder.plddt, getattr(self.config, "min_plddt", None)),
+            )
+        )
 
     @time_method()
     def run(self, design_state: DesignState) -> DesignState:
-        """Run the evaluation on each binder sequence."""
-        self._log(
-            f"Starting evaluation of {len(design_state.trajectory_data.final_seqs)} binder sequences"
-        )
+        """Evaluate each distinct sequence and batch work by auxiliary model."""
+        cfg = self.evaluation_config
+        use_gpu = _resolve_relax_use_gpu(cfg.use_gpu, getattr(self.environment_config, "device", None))
+        binders = []
+        sequences = dict.fromkeys(design_state.trajectory_data.final_seqs or [])
+        for i, seq in enumerate(sequences, 1):
+            timings = {}
+            with timer(f"Predict binder {i} complex", self._log, timings):
+                binder = self._predict_complex_unrelaxed(design_state, seq)
+            binder.timings = timings
+            if self._should_relax(binder):
+                with timer(f"Relax binder {i} complex", self._log, timings):
+                    binder.relaxed_pdb, debug, _ = relax_me(
+                        pdb_lines=binder.complex_pdb,
+                        use_gpu=use_gpu,
+                        max_iterations=cfg.max_iterations,
+                        tolerance=cfg.tolerance,
+                        stiffness=cfg.stiffness,
+                        max_outer_iterations=cfg.max_outer_iterations,
+                    )
+                    binder.unrelaxed_energy = float(debug["initial_energy"])
+                    binder.relaxed_energy = float(debug["final_energy"])
+                    binder.relax_rmsd = float(debug["rmsd"])
+            binders.append(binder)
 
-        for i, binder_seq in enumerate(design_state.trajectory_data.final_seqs):
-            self._evaluate_binder_sequence(design_state, binder_seq, i)
+        if binders:
+            with self._use_aux_model(self.monomer_folding_model):
+                for i, binder in enumerate(binders, 1):
+                    with timer(f"Fold binder {i} monomer", self._log, binder.timings):
+                        binder.monomer_pdb = self._fold_monomer(design_state, binder.binder_seq)
+            with self._use_aux_model(self.esm_model):
+                for i, binder in enumerate(binders, 1):
+                    with timer(f"Calculate ESM score for binder {i}", self._log, binder.timings):
+                        binder.esm_score = self._get_esm_score(design_state, binder.binder_seq)
 
+        design_state.evaluation_data.binders = binders
+        design_state.evaluation_data.evaluation_complete = True
         return design_state
 
-    @time_method()
-    def teardown(self, design_state: DesignState) -> None:
-        """Clean up resources and update design state."""
-        with timer(
-            "Update design state", self._log, design_state.evaluation_data.timings
-        ):
-            self._update_design_state(design_state)
-
-        self._stop_logging(design_state)
-        self._save_configuration_data(design_state)
-
-        self._log("Evaluation module teardown complete")
-        design_state.evaluation_data.evaluation_complete = True
-
-    @time_method()
     def _setup_models(self, design_state: DesignState) -> None:
-        """Initialize models needed for evaluation."""
-        with timer(
-            "Initialize AF complex model",
-            self._log,
-            design_state.evaluation_data.timings,
-        ):
-            self._log("Initializing AlphaFold model for complex evaluation")
-            self.af_complex_model = AFModel(
-                protocol="binder",
-                debug=False,
-                data_dir=self.environment_config.af_params_dir,
-                use_multimer=self.model_config.use_multimer_eval,
-                num_recycles=self.model_config.num_recycles_eval,
-            )
+        cfg = self.evaluation_config
+        models = self.model_config
+        self.af_complex_model = self._prepare_model(
+            models=models.eval_models, multimer=models.use_multimer_eval,
+            recycles=models.num_recycles_eval,
+        )
+        self._eval_models = self.af_complex_model.map_model_indices(models.eval_models)
+        self._load_aux_model("esm_model", cfg.plm_model, PLM_MODELS)
+        self._load_aux_model("monomer_folding_model", cfg.monomer_folding_model, FOLDING_MODELS)
 
-        with timer(
-            "Initialize ESM model", self._log, design_state.evaluation_data.timings
-        ):
-            self._log("Initializing ESM model for sequence evaluation")
-            self.esm_model = PLM_MODELS[self.evaluation_config.plm_model](device="cpu")
-
-        # Add monomer folding model initialization
-        with timer(
-            "Initialize monomer folding model",
-            self._log,
-            design_state.evaluation_data.timings,
-        ):
-            self._log(
-                f"Initializing monomer folding model: {self.evaluation_config.monomer_folding_model}"
-            )
-            self.monomer_folding_model = FOLDING_MODELS[
-                self.evaluation_config.monomer_folding_model
-            ]()
-
-    @time_method()
     def _fold_monomer(self, design_state: DesignState, binder_seq: str) -> str:
-        """Fold binder sequence as a monomer."""
         with tempfile.TemporaryDirectory() as tmpdir:
-            temp_dir_path = Path(tmpdir)
-            # Fold the binder structure
-            from mber.utils.pdb_utils import fold_binder
-
-            monomer_pdb = fold_binder(
-                self.monomer_folding_model, binder_seq, output_dir=temp_dir_path
-            )
-        return monomer_pdb
-
-    def _evaluate_binder_sequence(
-        self, design_state: DesignState, binder_seq: str, index: int
-    ) -> None:
-        """Evaluate a single binder sequence."""
-        self._log(
-            f"Evaluating binder sequence {index+1}/{len(design_state.trajectory_data.final_seqs)}"
-        )
-
-        # Create timing dictionary for this binder
-        binder_timings = {}
-
-        with timer(f"Predict binder {index+1} complex", self._log, binder_timings):
-            binder_data = self._predict_complex(
-                design_state=design_state, binder_seq=binder_seq
-            )
-
-        # Add monomer folding
-        with timer(f"Fold binder {index+1} monomer", self._log, binder_timings):
-            binder_data.monomer_pdb = self._fold_monomer(
-                design_state=design_state, binder_seq=binder_seq
-            )
-
-        with timer(
-            f"Calculate ESM score for binder {index+1}", self._log, binder_timings
-        ):
-            binder_data.esm_score = self._get_esm_score(
-                design_state=design_state, binder_seq=binder_seq
-            )
-
-        # Store the timing information in the binder data
-        binder_data.timings = binder_timings
-
-        # Add to evaluation data
-        design_state.evaluation_data.binders.append(binder_data)
-
-    def _setup_loss(self) -> None:
-        """Setup and configure loss functions for evaluation."""
-        # Configure main weight parameters
-        
-        self.af_complex_model.opt["weights"].update(    {
-                "dgram_cce": 0.0,
-                "rmsd": 0.0,
-                "fape": 0.0,
-                "con": self.loss_config.weights_con_intra,
-                "i_con": self.loss_config.weights_con_inter,
-                "pae": self.loss_config.weights_pae_intra,
-                "i_pae": self.loss_config.weights_pae_inter,
-                "rg": self.loss_config.weights_rg,
-                "iptm": self.loss_config.weights_iptm,
-                "plddt": self.loss_config.weights_plddt,
-                "seq_ent": self.loss_config.weights_seq_ent,
-                "hbond": self.loss_config.weights_hbond,
-                "salt_bridge": self.loss_config.weights_salt_bridge,
-            }
-        )
-
-        # Configure contact parameters
-        self.af_complex_model.opt["con"].update(
-            {
-                "num": self.loss_config.intra_contact_number,
-                "cutoff": self.loss_config.intra_contact_distance,
-                "binary": False,
-                "seqsep": 9,
-            }
-        )
-
-        self.af_complex_model.opt["i_con"].update(
-            {
-                "num": self.loss_config.inter_contact_number,
-                "cutoff": self.loss_config.inter_contact_distance,
-                "binary": False,
-            }
-        )
-
-        # Add additional loss functions
-        add_rg_loss(self.af_complex_model, self.loss_config.weights_rg)
-        add_i_ptm_loss(self.af_complex_model, self.loss_config.weights_iptm)
-        add_hbond_loss(self.af_complex_model, self.loss_config.weights_hbond)
-        add_salt_bridge_loss(
-            self.af_complex_model, self.loss_config.weights_salt_bridge
-        )
+            return fold_binder(self.monomer_folding_model, binder_seq, output_dir=Path(tmpdir))
 
     @time_method()
     def _setup_evaluation(self, design_state: DesignState) -> None:
@@ -248,12 +170,7 @@ class BaseEvaluationModule(BaseModule):
             template_pdb.flush()
             pdb_filename = template_pdb.name
 
-            # Determine which positions should be flexible or fixed
-            rm_binder_template = design_state.template_data.get_flex_pos(as_array=False)
-            rm_binder_seq = design_state.template_data.get_flex_pos(as_array=False)
-            rm_binder_sc = design_state.template_data.get_flex_pos(as_array=False)
-
-            # Initialize AF model with the template
+            flex = design_state.template_data.get_flex_pos(as_array=False)
             self.af_complex_model._prep_binder(
                 pdb_filename=pdb_filename,
                 chain=design_state.template_data.target_chain,
@@ -265,74 +182,31 @@ class BaseEvaluationModule(BaseModule):
                 rm_target_seq=False,
                 rm_target_sc=False,
                 rm_template_ic=True,
-                rm_binder=rm_binder_template,
-                rm_binder_seq=rm_binder_seq,
-                rm_binder_sc=rm_binder_sc,
+                rm_binder=flex,
+                rm_binder_seq=flex,
+                rm_binder_sc=flex,
             )
 
-    @time_method()
-    def _predict_complex(
+    def _predict_complex_unrelaxed(
         self, design_state: DesignState, binder_seq: str
     ) -> BinderData:
-        """Predict and evaluate the protein complex."""
-        # Run AlphaFold prediction
+        """Predict the protein complex and collect pre-relax metrics."""
         self.af_complex_model.predict(
             seq=binder_seq,
-            models=self.model_config.eval_models,
+            models=self._eval_models,
         )
-
-        # Get PDB output
         complex_pdb = self.af_complex_model.save_pdb()
-
-        # Relax structure
-        relaxed_pdb, relax_data, relax_violations = self._relax_pdb(
-            design_state=design_state, pdb_string=complex_pdb
-        )
-
-        # Extract evaluation metrics
-        evaluation_metrics = copy_dict(self.af_complex_model.aux["log"])
-
-        # Create and return binder data
+        evaluation_metrics = self.af_complex_model.aux["log"]
         return BinderData(
             binder_seq=binder_seq,
             complex_pdb=complex_pdb,
-            relaxed_pdb=relaxed_pdb,
-            plddt=evaluation_metrics["plddt"],
-            ptm=evaluation_metrics["ptm"],
-            i_ptm=evaluation_metrics["i_ptm"],
-            pae=evaluation_metrics["pae"],
-            i_pae=evaluation_metrics["i_pae"],
-            seq_ent=evaluation_metrics["seq_ent"],
-            unrelaxed_energy=relax_data["initial_energy"],
-            relaxed_energy=relax_data["final_energy"],
-            relax_rmsd=relax_data["rmsd"],
+            plddt=float(evaluation_metrics["plddt"]),
+            ptm=float(evaluation_metrics["ptm"]),
+            i_ptm=float(evaluation_metrics["i_ptm"]),
+            pae=float(evaluation_metrics["pae"]),
+            i_pae=float(evaluation_metrics["i_pae"]),
+            seq_ent=float(evaluation_metrics["seq_ent"]),
         )
 
-    @time_method()
-    def _relax_pdb(self, design_state: DesignState, pdb_string: str) -> tuple:
-        """Relax PDB structure using the AMBER force field."""
-        with tempfile.NamedTemporaryFile(suffix=".pdb") as input_pdb:
-            input_pdb.write(pdb_string.encode())
-            input_pdb.flush()
-
-            # Run relaxation with configurable parameters
-            relaxed_pdb, relax_data, relax_violations = relax_me(
-                pdb_filename=input_pdb.name,
-                use_gpu=self.evaluation_config.use_gpu,
-                max_iterations=self.evaluation_config.max_iterations,
-                tolerance=self.evaluation_config.tolerance,
-                stiffness=self.evaluation_config.stiffness,
-                max_outer_iterations=self.evaluation_config.max_outer_iterations,
-            )
-
-        return relaxed_pdb, relax_data, relax_violations
-
-    @time_method()
     def _get_esm_score(self, design_state: DesignState, binder_seq: str) -> float:
-        """Calculate ESM model score for a binder sequence."""
         return self.esm_model.get_unmask_cce_score(binder_seq)
-
-    @time_method()
-    def _update_design_state(self, design_state: DesignState) -> None:
-        """Update design state with evaluation results."""
-        design_state.evaluation_data.evaluation_complete = True

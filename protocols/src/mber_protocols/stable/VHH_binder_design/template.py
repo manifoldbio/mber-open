@@ -13,10 +13,6 @@ class TemplateModule(BaseTemplateModule):
         template_config: TemplateConfig,
         environment_config: EnvironmentConfig,
         verbose: bool = True,
+        **kwargs,
     ) -> None:
-        super().__init__(template_config, environment_config, verbose)
-        
-        # VHH-specific initializations can be added here
-        
-    # Override methods as needed for VHH-specific functionality
-    # For now, we're inheriting everything from the base class
+        super().__init__(template_config, environment_config, verbose, **kwargs)
