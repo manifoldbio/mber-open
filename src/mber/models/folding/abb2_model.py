@@ -1,8 +1,9 @@
-from .folding_model_bases import ProteinFoldingModel
+from .folding_model_bases import ProteinFoldingModel, _load_immune_builder
 from ImmuneBuilder import ABodyBuilder2
-from typing import Optional, List, Tuple, Union
+from typing import Optional
 from pathlib import Path
 import torch
+from mber.utils.runtime import resolve_aux_device
 
 
 class ABB2Model(ProteinFoldingModel):
@@ -11,13 +12,16 @@ class ABB2Model(ProteinFoldingModel):
     def __init__(
         self,
         model: ABodyBuilder2 = None,
-        device: str = "cuda" if torch.cuda.is_available() else "cpu",
+        device: Optional[str] = None,
     ):
         """Initialize ABodyBuilder2 model."""
+        device = resolve_aux_device() if device is None else str(device)
         if model is None:
-            model = ABodyBuilder2(numbering_scheme='raw')
+            model = _load_immune_builder(ABodyBuilder2, device)
         self.model = model
         self.device = device
+        if str(getattr(self.model, "device", None)) != self.device:
+            self.to_device(self.device)
 
     def predict_structure(
         self,
@@ -29,6 +33,8 @@ class ABB2Model(ProteinFoldingModel):
         
         Chains should be separated by the '|' character (e.g. "{Hchain_seq}|{Lchain_seq}")
         """
+        model = self._require_model()
+
         # if sequence contains (G4S)3, assume it is scFv and split it into H and L chains
         if "GGGGSGGGGSGGGGS" in sequence:
             sequence = sequence.split("GGGGSGGGGSGGGGS")
@@ -39,8 +45,7 @@ class ABB2Model(ProteinFoldingModel):
         print(f"Predicting structure for H chain: {sequence['H']} and L chain: {sequence['L']} with ABodyBuilder2...")
 
         with torch.no_grad():
-            antibody = self.model.predict(sequence)
-            
-        antibody.save(output_pdb_path)
+            antibody = model.predict(sequence)
 
+        antibody.save(output_pdb_path)
         return output_pdb_path

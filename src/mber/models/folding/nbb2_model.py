@@ -1,11 +1,11 @@
-from .folding_model_bases import ProteinFoldingModel
+from .folding_model_bases import ProteinFoldingModel, _load_immune_builder
 from ImmuneBuilder import NanoBodyBuilder2
-from ImmuneBuilder.NanoBodyBuilder2 import StructureModule, are_weights_ready, download_file, embed_dim, model_urls
 
 import os
-from typing import Optional, List, Tuple, Union
+from typing import Optional, Union
 from pathlib import Path
 import torch
+from mber.utils.runtime import resolve_aux_device
 
 
 class NBB2Model(ProteinFoldingModel):
@@ -14,18 +14,19 @@ class NBB2Model(ProteinFoldingModel):
     def __init__(
         self,
         model: NanoBodyBuilder2 = None,
-        device: str = "cuda" if torch.cuda.is_available() else "cpu",
+        device: Optional[str] = None,
         weights_dir: Optional[str] = "~/.mber/nbb2_weights",
     ):
         """Initialize NanoBodyBuilder2 model."""
-        # if weights dir does not exist, create it
-        weights_dir = os.path.expanduser(weights_dir)
-        os.makedirs(weights_dir, exist_ok=True)
-
+        device = resolve_aux_device() if device is None else str(device)
         if model is None:
-            model = NanoBodyBuilder2(numbering_scheme='raw', weights_dir=weights_dir)
+            weights_dir = os.path.expanduser(weights_dir)
+            os.makedirs(weights_dir, exist_ok=True)
+            model = _load_immune_builder(NanoBodyBuilder2, device, weights_dir=weights_dir)
         self.model = model
         self.device = device
+        if str(getattr(self.model, "device", None)) != self.device:
+            self.to_device(self.device)
 
     def predict_structure(
         self,
@@ -38,10 +39,12 @@ class NBB2Model(ProteinFoldingModel):
         Args:
             sequence: Amino acid sequence as string or dict ({"H": sequence})
             output_pdb_path: Path to save the PDB file
-        
+
         Returns:
             Path to the saved PDB file
         """
+        model = self._require_model()
+
         # Ensure output path is a string
         output_pdb_path = str(output_pdb_path)
         
@@ -54,8 +57,7 @@ class NBB2Model(ProteinFoldingModel):
             raise ValueError("Sequence must be a string or dictionary with chain as key")
             
         with torch.no_grad():
-            nanobody = self.model.predict(sequence)
-            
-        nanobody.save(output_pdb_path)
+            nanobody = model.predict(sequence)
 
+        nanobody.save(output_pdb_path)
         return output_pdb_path

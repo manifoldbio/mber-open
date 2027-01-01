@@ -83,7 +83,9 @@ class LogStore:
     def clear(self):
         """Clear all logs."""
         with self.lock:
-            self.logs = []
+            self.logs.clear()
+
+    clear_logs = clear
 
 
 class MberLogger:
@@ -99,7 +101,8 @@ class MberLogger:
         name: str, 
         verbose: bool = True, 
         log_file: Optional[str] = None, 
-        level: int = logging.INFO
+        level: int = logging.INFO,
+        reset_logs: bool = False,
     ) -> Tuple[logging.Logger, LogStore]:
         """
         Setup a logger with console and optional file handlers.
@@ -110,12 +113,15 @@ class MberLogger:
             verbose: Whether to print to console in addition to logging
             log_file: Optional path to log file
             level: Logging level (default: INFO)
+            reset_logs: Start a fresh log without replacing existing handlers.
             
         Returns:
             The configured logger and a log store
         """
         # Check if logger already exists
         if name in MberLogger._loggers:
+            if reset_logs:
+                MberLogger.clear_logs(name)
             return MberLogger._loggers[name]
         
         # Create logger
@@ -151,6 +157,17 @@ class MberLogger:
         
         return logger, log_store
     
+    get_logger = setup_logger
+
+    @staticmethod
+    def clear_logs(name: Optional[str] = None) -> None:
+        """Clear stored entries for one logger, or all loggers if omitted."""
+        for key, (_, store) in MberLogger._loggers.items():
+            if name is None or key == name:
+                store.clear()
+
+    reset_logs = clear_logs
+
     @staticmethod
     def log(
         logger: logging.Logger, 

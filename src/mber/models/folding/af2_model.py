@@ -1,9 +1,11 @@
 from .folding_model_bases import ProteinFoldingModel
-from typing import Optional, List, Tuple, Union
 from pathlib import Path
-from colabdesign import mk_afdesign_model, clear_mem
+from mber.utils.runtime import preserve_xla_flags, resolve_aux_device
 import torch
 import re
+
+with preserve_xla_flags():
+    from colabdesign import mk_afdesign_model
 
 
 class AF2Model(ProteinFoldingModel):
@@ -12,11 +14,11 @@ class AF2Model(ProteinFoldingModel):
     def __init__(
         self,
         model = None,
-        device: str = "cuda" if torch.cuda.is_available() else "cpu",
+        device: str | None = None,
     ):
         """Initialize AF2 model (ColabDesign)."""
-        self.device = device
-        self.model = mk_afdesign_model(
+        self.device = resolve_aux_device() if device is None else str(device)
+        self.model = model if model is not None else mk_afdesign_model(
                             protocol="hallucination",
                             use_templates=False,
                             initial_guess=False,
@@ -26,12 +28,27 @@ class AF2Model(ProteinFoldingModel):
                             use_multimer=False,
                         )
 
+    def to_device(self, device: str) -> "AF2Model":
+        """Place ColabDesign weights on the requested JAX device."""
+        model = self._require_model()
+        if not hasattr(model, "_model_params"):
+            return super().to_device(device)
+        import jax
+
+        target = torch.device(device)
+        backend = "gpu" if target.type == "cuda" else target.type
+        dest = jax.devices(backend)[target.index or 0]
+        model._model_params = jax.device_put(model._model_params, dest)
+        self.device = str(target)
+        return self
+
     def predict_structure(
         self,
         sequence: str,
         output_pdb_path: Path,
     ) -> Path:
         """Predict the 3D structure of a protein sequence and save it as a PDB file."""
+        self._require_model()
         if '|' in sequence:
             raise ValueError("AF2Model does not currently support multiple chains.")
 
